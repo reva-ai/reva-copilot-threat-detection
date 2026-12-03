@@ -87,6 +87,11 @@ export const handleConfigPolicyWrite = async (req) => {
     });
     return withCorrelation(headers, jsonResponse(200, result));
   } catch (err) {
+    // The log backend keeps no state to write to. That is a property of the deployment, not a
+    // fault in the caller's payload, so say so instead of reporting a 400.
+    if (err?.code === "POLICY_READ_ONLY") {
+      return withCorrelation(headers, jsonResponse(501, { updated: false, error: err.message }));
+    }
     return withCorrelation(headers, badRequest("Invalid config payload.", err.message));
   }
 };

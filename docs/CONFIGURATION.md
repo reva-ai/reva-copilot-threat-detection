@@ -3,15 +3,14 @@
 Everything is an environment variable. This page lists all of them, grouped by what they
 are for, with the defaults the code actually applies.
 
-**The short version.** Six variables make a working, secure deployment:
+**The short version.** Five variables make a working, secure deployment:
 
 ```bash
 ENTRA_TENANT_ID=<your tenant GUID>
 ENTRA_AUDIENCE=https://threatdetection.yourcompany.com
 ENTRA_ALLOWED_APP_IDS=<the Application (client) ID from setup>
-REVA_PDP_URL=https://api.<your-env>.reva.ai/pdp/v2/ai/evaluation
-REVA_POLICY_STORE_ID=<policy store id>
-REVA_PDP_TOKEN=<v2 API token>
+REVA_HOST=https://api.<your-env>.reva.ai
+REVA_AUTH_TOKEN=<Reva auth token>
 ```
 
 Everything else has a default that is right for most deployments. Prefer leaving a variable
@@ -74,21 +73,21 @@ no way to accidentally run it unauthenticated. Never set this outside a laptop.
 ## The Reva PDP: where decisions come from
 
 ```bash
-REVA_PDP_URL=https://api.<your-env>.reva.ai/pdp/v2/ai/evaluation   # required
-REVA_POLICY_STORE_ID=<policy store id>                             # required
-REVA_PDP_TOKEN=<v2 API token>                                      # required
+REVA_HOST=https://api.<your-env>.reva.ai                           # required
+REVA_AUTH_TOKEN=<Reva auth token>                                  # required
 REVA_PDP_ORIGIN=https://<your-console>.reva.ai                     # if your tenant needs it
 REVA_PDP_SURFACE_RESPONSE=false
 ```
 
-All three required values must be present, or the service silently falls back to the local
+`REVA_AUTH_TOKEN` must be present, or the service silently falls back to the local
 `BLOCKED_*` word list instead of asking the PDP — which looks like the PDP allowing
-everything.
+everything. This includes a deployment still carrying the pre-0.3.0 `REVA_PDP_URL` /
+`REVA_POLICY_STORE_ID` / `REVA_PDP_TOKEN`: none of those is read any more.
 
-The URL must be the **full** endpoint ending `/pdp/v2/ai/evaluation`, with a **v2** token: a
-token issued for `/pdp/access/v1/…` returns `401` on v2. That failure presents as an
-authentication problem rather than a version problem, so the service reports it as
-`errorKind: "auth"` and never as a policy block.
+The endpoint is fixed: `{REVA_HOST}/pdp/ai/access/ai/evaluation`; the token goes in
+`X-API-Token`. A `401` presents as an authentication problem, so the service reports it as
+`errorKind: "auth"` and never as a policy block. A `403` carrying a decision is a policy
+deny (reason 101); a guardrail `conditional_allow` is an allow.
 
 `REVA_PDP_SURFACE_RESPONSE=true` passes the PDP's own reason text through to Copilot. Useful
 while tuning policy; consider whether you want policy detail visible to end users.
@@ -290,7 +289,7 @@ comes from the store, and from `PUT /config/policy` if you enable it.
 ## Storage
 
 ```bash
-STORAGE_BACKEND=memory        # memory (default) | dynamodb
+STORAGE_BACKEND=memory        # memory (default) | log | dynamodb
 OBS_MAX_EVENTS=200
 DYNAMODB_TABLE_NAME=<table>   # implies dynamodb when set
 ```
@@ -301,6 +300,11 @@ the observability event log; both can be absent and Copilot still gets correct a
 **`memory`** keeps everything in-process and pulls in no dependencies. Events vanish on
 restart and are invisible to other instances behind a load balancer. Fine for a single
 container; not for anything horizontally scaled where the event log matters.
+
+**`log`** writes each event as one JSON line to stdout (`type: copilot-threat-detection.event`)
+for CloudWatch Logs or any log shipper to pick up, and keeps nothing in the process. The
+events list is empty, `PUT /config/policy` answers 501, and the word lists come from
+`BLOCKED_TERMS` / `BLOCKED_TOOL_NAMES`. It needs no dependencies and suits Lambda.
 
 **`dynamodb`** requires the optional AWS SDK packages:
 

@@ -87,7 +87,7 @@ see the network between Copilot and your endpoint, which is why deployment regio
 
 - [ ] `ENTRA_ALLOWED_APP_IDS` set to your registered Application (client) ID
 - [ ] `ENTRA_TENANT_ID` and `ENTRA_AUDIENCE` set; `ALLOW_INSECURE_LOCAL_AUTH` **unset**
-- [ ] `REVA_PDP_TOKEN` held in a secret manager, not in plaintext configuration, with a
+- [ ] `REVA_AUTH_TOKEN` held in a secret manager, not in plaintext configuration, with a
       rotation owner
 - [ ] `REVA_FAIL_OPEN` unset or `false`
 - [ ] `REVA_MODE` unset or `enforce` — a deployment left in `monitor` records denials and

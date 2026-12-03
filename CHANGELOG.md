@@ -3,6 +3,48 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org),
 with the pre-1.0 convention that breaking changes land in the minor.
 
+## 0.3.0 — 2026-12-03
+
+Brings the public plugin onto the Reva evaluation contract the internal build already uses,
+and adds the pieces a Lambda deployment needs. The public design is unchanged: no runtime
+dependencies, host-agnostic routes behind thin adapters, in-memory storage by default,
+redaction before anything is stored.
+
+### Breaking
+
+- **Configuration changed. `REVA_PDP_URL`, `REVA_POLICY_STORE_ID` and `REVA_PDP_TOKEN` are no
+  longer read; set `REVA_HOST` and `REVA_AUTH_TOKEN`.** The service posts to
+  `{REVA_HOST}/pdp/ai/access/ai/evaluation` with the token in `X-API-Token`.
+
+  **Hazard when upgrading:** if only the old variables are set, the service starts, finds no
+  Reva token, and silently falls back to the local `BLOCKED_*` word list, which with no word
+  list allows everything. Nothing errors. After upgrading, confirm that observability events
+  carry `pdp` diagnostics, or that `/pdp/ai/access/ai/evaluation` shows traffic on the Reva side.
+- **A `403` that carries a decision is now a policy deny (reason `101`)**, where 0.2.0 treated
+  a `403` without `error_type` as a protocol fault (`103`). A guardrail `conditional_allow`
+  is an allow. A non-JSON `403` (a WAF page) is still `upstream-blocked`.
+- **No conversation history is sent.** The request body is `{content, "rtg/a2a": {...}}` with a
+  small bounded context (64 pairs, 512 bytes); Reva keeps the thread's memory, keyed by
+  `X-Reva-Thread-Id`. `src/core/turn.mjs` and its tests are removed. The `payloadShape`
+  diagnostic now reports context size and lifted/skipped tool arguments.
+
+### Added
+
+- `STORAGE_BACKEND=log`: one JSON line per request on stdout, no state, no dependencies.
+- Retry once without context when Reva answers `400`, sharing one deadline with the first attempt.
+- `test/lambda-resolution.test.js`: resolves Lambda handler strings as the runtime does, against
+  a zip-shaped copy, with API Gateway v1 and v2 events.
+- `test/rtg-contract.test.js`: end-to-end contract tests through the Lambda adapter against a
+  mock Reva on 127.0.0.1.
+
+### Changed
+
+- The static dev token is compared in constant time.
+- `PUT /config/policy` answers `501` under `STORAGE_BACKEND=log` rather than `400`.
+- Lambda handler strings are documented correctly: `src/adapters/lambda/index.<export>`.
+- Older tests now set `REVA_HOST` / `REVA_AUTH_TOKEN` explicitly instead of inheriting them from
+  the developer's shell.
+
 ## 0.2.0 — 2026-09-10
 
 The first tagged release. `SECURITY.md` asks you to pin a tag rather than track a branch;

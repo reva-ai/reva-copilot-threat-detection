@@ -22,9 +22,9 @@ tool call.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Copilot shows `securityWebhookBlocked`, but the event log shows **Allow** | The response arrived after Copilot's ~1000 ms budget, and the environment's error behaviour is **Block the query**. `serverBudgetExceeded` is host-side only and cannot see the network, so it reads `false` | [Blocked by Copilot while the log says Allow](#blocked-by-copilot-while-the-log-says-allow) below |
-| Every tool call blocked, reasonCode **103** | The service could not reach, authenticate to, or satisfy the Reva PDP | Read `errorKind` on the observability event: `transport` / `timeout` → check `REVA_PDP_URL` and egress; `auth` → the token is not a **v2** token ([INSTALL §7](INSTALL.md#7-a-note-on-the-reva-token)); `invalid-payload` → the PDP rejected the request body, and its own reason is on the event |
+| Every tool call blocked, reasonCode **103** | The service could not reach, authenticate to, or satisfy the Reva PDP | Read `errorKind` on the observability event: `transport` / `timeout` → check `REVA_HOST` and egress; `auth` → the token is not valid for this endpoint ([INSTALL §7](INSTALL.md#7-a-note-on-the-reva-token)); `invalid-payload` → the PDP rejected the request body, and its own reason is on the event |
 | One chat blocks every call from some point on, while other chats are fine | A prior turn in `session.messages` had no captured answer, so the PDP rejected the whole request with `400 invalid session: …response…is required` | Handled: unanswered turns are dropped before sending, and a turn answered by a tool call uses the tool result. If you see this, the payload gained a session entry from somewhere else — check `errorKind: invalid-payload` and the PDP's own reason on the event |
-| PDP `401` | v1 token against the v2 endpoint | Issue a v2 token |
+| PDP `401` | Token not valid for `/pdp/ai/access/ai/evaluation` | Issue a token for that endpoint |
 | PDP `403` *"requires a Tool resource, resolved …"* or *"requires action invokeTool"* | The entity **type** or the **action** is not what the schema pairs. Ids are free-form; types and actions are not | Fix the type/action pairing. This is not a policy decision, despite the 403 — the reason text is on the observability event |
 | `400 managed context records are not supported at managed context.<key>` | A record was added to `context` outside the API's allowlist | Records are allowed only for `conversation`, `hops`, `chatHistory`, `environment` and `onBehalfOf`. Everything else must be a flat scalar or a scalar array. The error names the offending key |
 | Tool calls blocked intermittently, `errorKind: upstream-blocked`, `responsePreview` is HTML | A CDN or WAF in front of the PDP rejected the request; it never reached the PDP | See [A WAF in front of the PDP](#a-waf-in-front-of-the-pdp) below. Not a payload problem and not a policy decision — the PDP has no decision-log entry for it at all |
@@ -111,7 +111,7 @@ long conversation sails through. Total body size is not the trigger: a large pay
 ordinary prose is fine.
 
 **Fix.** Exempt the PDP evaluation route from content-inspection rules. On AWS WAF, scope
-down the managed rule groups so they do not apply to `POST /pdp/v2/ai/evaluation`, or add a
+down the managed rule groups so they do not apply to `POST /pdp/ai/access/ai/evaluation`, or add a
 higher-priority `Allow` rule for that path. The equivalent exists in every WAF product.
 
 This is infrastructure in front of the PDP, so on a Reva-hosted PDP it is a request to Reva;
@@ -146,7 +146,7 @@ every request records:
 | `errorKind` | which of transport / timeout / auth / invalid-payload / upstream-blocked / no-principal |
 | `callerAppId` | the application whose token we accepted — compare with `ENTRA_ALLOWED_APP_IDS` |
 | `entityResolution` | how each id resolved: `id-map`, `name-map` or `slug` |
-| `payloadShape` | `conversation` and `hops` counts — **they must be equal** |
+| `payloadShape` | context pair/byte counts against the 64 / 512 budget, and which tool arguments were lifted or skipped |
 | `latency.serverBudgetExceeded` | whether the decision was too late to count. Host-side: it cannot see the network to Copilot |
 | `latency.gatewayMs` / `coldStart` | time spent before the route ran — cold-start init and queueing |
 | `monitorWouldDeny` | in monitor mode, the denial that was recorded and not enforced |

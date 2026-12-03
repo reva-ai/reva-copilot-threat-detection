@@ -30,8 +30,8 @@ depends on the one before it.
  └────────────────────────────┘
       │                   ▲
       │ POST              │ { "decision": true | false }
-      │ /pdp/v2/ai/       │
-      │ evaluation        │
+      │ /pdp/ai/access/ │
+      │ ai/evaluation     │
       │ (Reva token)      │
       ▼                   │
  ┌────────────────────────────┐   4. Cedar policies + guardrails decide
@@ -81,7 +81,7 @@ unless the environment's error behavior says otherwise.
 | **Power Platform Administrator** role | The threat-detection settings are invisible or read-only without it |
 | A **domain verified in your Entra tenant** | The Application ID URI must be an HTTPS URL on a domain you own and have verified. This is the single hardest requirement — see the warning below |
 | An Entra tenant admin who can register an app | You will create one app registration with a scope and a federated credential |
-| Reva policy store id, PDP URL, and a **v2** API token | From your Reva tenant. A v1 token will not work — see §7 |
+| Reva host and auth token | From your Reva tenant. The token is sent as `X-API-Token` — see §7 |
 | Node.js 20+ hosting | AWS Lambda + API Gateway (this package) or Azure App Service |
 
 > **The verified-domain requirement kills the obvious shortcuts.** `ngrok`, `*.onrender.com`
@@ -171,13 +171,17 @@ CMD ["node", "src/adapters/node/server.mjs"]
 `src/adapters/lambda/index.mjs` exports one handler per route, so each can sit behind its
 own function and its own IAM role:
 
-| Route | Export | Lambda handler |
+| Route | Export | Lambda handler (zip root = repository root) |
 |---|---|---|
-| `POST /validate` | `validate` | `index.validate` |
-| `POST /analyze-tool-execution` | `analyzeToolExecution` | `index.analyzeToolExecution` |
+| `POST /validate` | `validate` | `src/adapters/lambda/index.validate` |
+| `POST /analyze-tool-execution` | `analyzeToolExecution` | `src/adapters/lambda/index.analyzeToolExecution` |
 
-Zip the repository (or just `src/`), set the handler as above, runtime Node 20+. Route both
-through API Gateway — HTTP API or REST API — preserving the `Authorization` and
+Zip the repository (or just `src/` — then drop the leading `src/` from the handler), runtime
+Node 20+. The handler string is the file path without its extension, a dot, then the export
+name; `test/lambda-resolution.test.js` checks exactly this resolution against a zip-shaped copy.
+Authentication is built when the function initialises, so a function with no
+`ENTRA_ALLOWED_APP_IDS` (or `ALLOW_INSECURE_LOCAL_AUTH=true`) fails at cold start rather than
+serving unauthenticated. Route both through API Gateway — HTTP API or REST API — preserving the `Authorization` and
 `x-ms-correlation-id` headers, and without rewriting the paths.
 
 On Lambda you will usually want `STORAGE_BACKEND=dynamodb`, since in-memory storage is
@@ -340,9 +344,8 @@ ENTRA_AUDIENCE=https://threatdetection.yourcompany.com   # MUST equal the Applic
 ENTRA_ALLOWED_APP_IDS=<Application (client) ID>
 
 # Where we send the authorization question (Reva)
-REVA_PDP_URL=https://api.<your-env>.reva.ai/pdp/v2/ai/evaluation
-REVA_POLICY_STORE_ID=<policy store uuid>
-REVA_PDP_TOKEN=<v2 api token>
+REVA_HOST=https://api.<your-env>.reva.ai
+REVA_AUTH_TOKEN=<Reva auth token>
 ```
 
 That is the whole required set. Storage defaults to in-memory and needs no configuration;
@@ -449,8 +452,9 @@ Entra misconfiguration surfaces; §9 decodes the errors.
 
 ## 7. A note on the Reva token
 
-A token that works against `/pdp/access/v1/ai/evaluation` returns **401** against
-`/pdp/v2/ai/evaluation`. Issue a fresh token for v2.
+The service posts to `{REVA_HOST}/pdp/ai/access/ai/evaluation` with the token in the
+`X-API-Token` header (a leading `Bearer ` on `REVA_AUTH_TOKEN` is accepted and not doubled).
+A token issued for a different Reva endpoint family returns **401** here. Issue a token for this one.
 
 The failure looks like an authentication problem rather than a version problem, so it is
 easy to misdiagnose. The service distinguishes them: a 401 with no decision body is reported
@@ -512,11 +516,12 @@ not answer without tool output."*
 Every observability event carries a `payloadShape`:
 
 ```json
-"payloadShape": { "conversation": 2, "hops": 2, "sessionTurn": 3, "sessionMessages": 2 }
+"payloadShape": { "contextPairs": 12, "contextBytes": 310, "argsLifted": ["to"], "argsSkipped": [] }
 ```
 
-**`conversation` and `hops` must always be equal.** They are the same turn counted two ways;
-a divergence is a defect, and this is the cheapest place to see it.
+`contextPairs` must stay within 64 and `contextBytes` within 512 (the API's budget); anything
+over is trimmed, and `argsSkipped` says which tool arguments were not sent and why. The plugin
+sends no conversation history: Reva holds the thread's memory keyed by `X-Reva-Thread-Id`.
 
 Then read the **Reva decision log**. The client response is only `{"decision": …}` — no
 score, no chain, no reason — so guardrail verdicts (prompt injection, intent drift) are

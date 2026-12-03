@@ -7,8 +7,8 @@
  * runtime dependencies unless you opt into DynamoDB storage.
  *
  * Start it:
- *   ENTRA_TENANT_ID=... ENTRA_AUDIENCE=... REVA_PDP_URL=... \
- *   REVA_POLICY_STORE_ID=... REVA_PDP_TOKEN=... node src/adapters/node/server.mjs
+ *   ENTRA_TENANT_ID=... ENTRA_AUDIENCE=... REVA_HOST=... \
+ *   REVA_AUTH_TOKEN=... node src/adapters/node/server.mjs
  *
  * TLS is deliberately not handled here. Copilot Studio requires HTTPS, and terminating it
  * belongs to the platform in front of this process — App Service, an ingress controller, a

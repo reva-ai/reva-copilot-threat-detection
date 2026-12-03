@@ -23,8 +23,8 @@ and does not see your traffic.
  └────────────────────────────┘
       │                   ▲
       │ POST              │ { "decision": true | false }
-      │ /pdp/v2/ai/       │
-      │ evaluation        │
+      │ /pdp/ai/access/ │
+      │ ai/evaluation     │
       │ (Reva token)      │
       ▼                   │
  ┌────────────────────────────┐   4. Cedar policies + guardrails decide
@@ -57,9 +57,8 @@ npm test        # no network needed
 ENTRA_TENANT_ID=<your tenant>            \
 ENTRA_AUDIENCE=https://td.example.com    \
 ENTRA_ALLOWED_APP_IDS=<your app id>      \
-REVA_PDP_URL=https://api.<env>.reva.ai/pdp/v2/ai/evaluation \
-REVA_POLICY_STORE_ID=<store>             \
-REVA_PDP_TOKEN=<v2 token>                \
+REVA_HOST=https://api.<env>.reva.ai      \
+REVA_AUTH_TOKEN=<Reva auth token>        \
 npm start
 ```
 
@@ -107,8 +106,9 @@ Platform region, or the container was cold. Every event carries a phase breakdow
 ## What it sends, and what it keeps
 
 Copilot's payload is translated into a Reva evaluation request: the acting agent, the tool,
-the originating user, the turn's conversation and hops, and a sentence describing what this
-particular hop does. That last one matters — sending the user's prompt instead would compare
+the originating user, a small bounded set of context attributes, and a sentence describing
+what this particular hop does. Reva keeps the thread's history itself, so no conversation
+is replayed. That last one matters — sending the user's prompt instead would compare
 the hop against itself, and no amount of drift would ever register.
 
 Nothing conversational is **retained**. Prompts, planner reasoning, chat history, tool

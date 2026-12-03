@@ -159,6 +159,17 @@ function findJwk(keys, kid) {
   return keys.find((key) => key.kid === kid && key.kty === "RSA" && key.use === "sig");
 }
 
+/**
+ * Compares two secrets without leaking, through response timing, how many leading characters
+ * matched. Both sides are hashed first so timingSafeEqual always sees equal-length buffers —
+ * it throws on a length mismatch, and checking the length ourselves would leak the length.
+ */
+function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const digest = (value) => crypto.createHash("sha256").update(value).digest();
+  return crypto.timingSafeEqual(digest(a), digest(b));
+}
+
 export function createAuth(options = {}) {
   // Refuse to run Entra mode without an application allowlist.
   //
@@ -226,7 +237,7 @@ export function createAuth(options = {}) {
     }
 
     if (options.mode === "static") {
-      if (token !== options.staticToken) {
+      if (!safeEqual(token, options.staticToken)) {
         return { ok: false, reason: "Bearer token does not match the configured token." };
       }
 

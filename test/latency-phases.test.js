@@ -33,9 +33,8 @@ async function loadRoute(env = {}) {
 const PDP_ENV = {
   ALLOW_INSECURE_LOCAL_AUTH: "true",
   AUTH_TOKEN: "dev-token",
-  REVA_PDP_URL: "https://pdp.example/pdp/v2/ai/evaluation",
-  REVA_POLICY_STORE_ID: "store-1",
-  REVA_PDP_TOKEN: "tok",
+  REVA_HOST: "https://pdp.example",
+  REVA_AUTH_TOKEN: "tok",
   REVA_PDP_TIMEOUT_MS: "500"
 };
 
@@ -182,9 +181,8 @@ test("without a PDP, the configured terms still read and still block", async () 
     const { handleAnalyzeToolExecution } = await loadRoute({
       ALLOW_INSECURE_LOCAL_AUTH: "true",
       AUTH_TOKEN: "dev-token",
-      REVA_PDP_URL: undefined,
-      REVA_POLICY_STORE_ID: undefined,
-      REVA_PDP_TOKEN: undefined
+      REVA_HOST: undefined,
+      REVA_AUTH_TOKEN: undefined
     });
     const res = await handleAnalyzeToolExecution(request());
     assert.equal(JSON.parse(res.body).blockAction, true, "the fallback must still enforce its terms");

@@ -1,3 +1,18 @@
+/**
+ * Reva RTG client for Copilot Studio threat detection.
+ *
+ * Same minimal wiring as Kong / LiteLLM:
+ *   REVA_HOST        host or base URL (default api.reva.ai)
+ *   REVA_AUTH_TOKEN  gateway credential (required)
+ *
+ * POST {host}/pdp/ai/access/ai/evaluation with root prompt + rtg/a2a.
+ * Auth: X-API-Token: Bearer <REVA_AUTH_TOKEN> (Kong-compatible).
+ *
+ * No transaction tokens: Copilot cannot forward X-Transaction-Token between tool webhooks.
+ * Each call is a standalone eval with threadId = Copilot conversationId, and a traceparent
+ * whose trace-id comes from the planId, so each user message is its own trace.
+ */
+
 import { REASON_CODE_BLOCKED_REVA_PDP } from "./policy.mjs";
 import { hopIntent } from "./hop-intent.mjs";
 import {
@@ -7,15 +22,9 @@ import {
   resolveUser,
   resolveUserGroups
 } from "./mapping.mjs";
-import {
-  buildSessionBlock,
-  buildTurnCollections,
-  fitToBudget,
-  resolveStartedAt,
-  segment,
-  SESSION_MAX_CHARS,
-  SESSION_MAX_TURNS
-} from "./turn.mjs";
+
+export const RTG_EVAL_PATH = "/pdp/ai/access/ai/evaluation";
+const DEFAULT_REVA_HOST = "api.reva.ai";
 
 /** Parse a JSON object env var into a plain map; {} on missing/invalid input. */
 function parseJsonObjectEnv(raw) {
@@ -33,12 +42,33 @@ function intEnv(raw, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/** Strip an optional Bearer prefix (Kong / LiteLLM do the same). */
+export function stripBearer(raw) {
+  const s = String(raw || "").trim();
+  const m = s.match(/^Bearer\s+(.+)$/i);
+  return (m ? m[1] : s).trim();
+}
+
+/**
+ * REVA_HOST as a base URL. Host-only values use HTTPS (Kong / LiteLLM parity).
+ */
+export function revaBaseUrl(host) {
+  const h = String(host || "").trim().replace(/\/+$/, "") || DEFAULT_REVA_HOST;
+  return /^https?:\/\//i.test(h) ? h : `https://${h}`;
+}
+
+/** Evaluate URL from REVA_HOST + fixed RTG path (Kong/LiteLLM parity). */
+export function resolveRtgEvaluateUrl(env = process.env) {
+  return revaBaseUrl(env.REVA_HOST) + RTG_EVAL_PATH;
+}
+
 export function buildRevaPdpConfigFromEnv(env = process.env) {
   const t = (k) => env[k] === "true" || env[k] === "1";
+  const pdpToken = stripBearer(env.REVA_AUTH_TOKEN || "");
   return {
-    pdpUrl: env.REVA_PDP_URL || "",
-    policyStoreId: env.REVA_POLICY_STORE_ID || "",
-    pdpToken: env.REVA_PDP_TOKEN || "",
+    pdpUrl: resolveRtgEvaluateUrl(env),
+    revaHost: revaBaseUrl(env.REVA_HOST),
+    pdpToken,
     /** Optional Origin header for the Reva gateway. Only sent when set. */
     pdpOrigin: env.REVA_PDP_ORIGIN || "",
     /** Kept for backward compatibility; the full map set lives on `mapping`. */
@@ -82,7 +112,7 @@ export function buildRevaPdpConfigFromEnv(env = process.env) {
      * The policy store namespaces run-time attributes with the store name (spaces and
      * underscores stripped, casing kept, "_" appended). Cedar matches context keys by exact
      * name and a missing key is NOT an error — it fails the `has` guard, so a wrong prefix
-     * means the policy publishes and never fires. Empty preserves the deployed v1 behaviour.
+     * means the policy publishes and never fires.
      */
     contextAttrPrefix: env.REVA_CONTEXT_ATTR_PREFIX || "",
     /**
@@ -99,14 +129,15 @@ export function buildRevaPdpConfigFromEnv(env = process.env) {
      * key no policy mentions, so a store that does not use them is unaffected.
      */
     sendCopilotContext: env.REVA_SEND_COPILOT_CONTEXT !== "false",
+    liftInputValues: env.REVA_LIFT_INPUT_VALUES !== "false",
     includePlannerThought: env.REVA_INCLUDE_PLANNER_THOUGHT !== "false",
-    sessionMaxTurns: intEnv(env.REVA_SESSION_MAX_TURNS, SESSION_MAX_TURNS),
-    sessionMaxChars: intEnv(env.REVA_SESSION_MAX_CHARS, SESSION_MAX_CHARS)
+    promptKey: env.REVA_PROMPT_KEY || "content"
   };
 }
 
+/** Like Kong/LiteLLM: REVA_AUTH_TOKEN is enough; host defaults to api.reva.ai. */
 export function isRevaPdpConfigured(config) {
-  return Boolean(config.pdpUrl && config.policyStoreId && config.pdpToken);
+  return Boolean(config?.pdpToken);
 }
 
 function normalizePlannerContext(payload) {
@@ -120,15 +151,9 @@ function normalizePlannerContext(payload) {
   return { ...raw, previousToolOutputs };
 }
 
-/**
- * W3C traceparent. The trace-id derives from the CONVERSATION id so every decision in one
- * chat shares a trace; the span-id from the per-request correlation id. Without it the PDP
- * starts a fresh trace and the decision rows for a turn scatter — and those rows only mean
- * anything read together.
- */
-function buildTraceparent(conversationId, correlationId) {
+function buildTraceparent(traceKey, correlationId) {
   const hexOnly = (s) => String(s || "").toLowerCase().replace(/[^0-9a-f]/g, "");
-  const traceSrc = hexOnly(conversationId) || hexOnly(correlationId);
+  const traceSrc = hexOnly(traceKey) || hexOnly(correlationId);
   if (traceSrc.length < 8) return null;
   const traceId = traceSrc.slice(0, 32).padEnd(32, "0");
   const spanSrc = hexOnly(correlationId);
@@ -147,36 +172,169 @@ function extractInputValues(payload) {
   );
 }
 
+/** RTG managed-context budget (same as Kong / interceptor). */
+export const MANAGED_CONTEXT_MAX_BYTES = 512;
+export const CONTEXT_MAX_PAIRS = 64;
+
+export function managedContextBytes(context) {
+  return Buffer.byteLength(JSON.stringify(context || {}), "utf8");
+}
+
+const LIFT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const LIFT_RESERVED = new Set([
+  "tenantId",
+  "channelId",
+  "agentEnvironmentId",
+  "agentIsPublished",
+  "copilotToolType"
+]);
+
+// Fingerprinted reserved / credential names (Kong / interceptor parity).
+const CONTEXT_RESERVED = new Set([
+  "action",
+  "authkey",
+  "endpointtype",
+  "endpointurl",
+  "history",
+  "issuer",
+  "onbehalfof",
+  "originurl",
+  "origintype",
+  "principal",
+  "prompt",
+  "promptintent",
+  "promptkey",
+  "resource",
+  "rtga2a",
+  "subject",
+  "threadid"
+]);
+const CONTEXT_CREDENTIAL = new Set([
+  "accesstoken",
+  "apikey",
+  "authorization",
+  "auth",
+  "bearertoken",
+  "clientsecret",
+  "cookie",
+  "credential",
+  "idtoken",
+  "oauthtoken",
+  "password",
+  "passwd",
+  "privatekey",
+  "proxyauthorization",
+  "refreshtoken",
+  "secret",
+  "secretkey",
+  "sessiontoken",
+  "setcookie",
+  "transactiontoken",
+  "xapikey",
+  "xapitoken",
+  "xtransactiontoken"
+]);
+
+function fingerprint(name) {
+  return String(name || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0080-\uffff]/g, "");
+}
+
+function looksLikeCredential(text) {
+  const raw = String(text || "").trim();
+  if (raw.slice(0, 7).toLowerCase() === "bearer ") return true;
+  const parts = raw.split(".");
+  if (parts.length === 3 || parts.length === 5) {
+    return parts.every((p) => /^[0-9A-Za-z_-]+={0,2}$/.test(p) && p.length >= 8);
+  }
+  return false;
+}
+
+function liftRefusal(value) {
+  if (value === null || value === undefined) return "null";
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "empty-array";
+    const kind = typeof value[0];
+    const ok = value.every(
+      (x) => x !== null && typeof x !== "object" && typeof x === kind && liftRefusal(x) === null
+    );
+    return ok ? null : "unsupported-array";
+  }
+  switch (typeof value) {
+    case "boolean":
+      return null;
+    case "number":
+      return Number.isSafeInteger(value) ? null : "not-a-safe-integer";
+    case "string":
+      return looksLikeCredential(value) ? "credential" : null;
+    case "object":
+      return "object";
+    default:
+      return "unsupported";
+  }
+}
+
+export function liftInputValues(
+  inputValues,
+  { prefix = "", taken = {}, maxBytes = MANAGED_CONTEXT_MAX_BYTES } = {}
+) {
+  const attrs = {};
+  const lifted = [];
+  const skipped = [];
+
+  const candidates = [];
+  for (const [name, value] of Object.entries(inputValues || {})) {
+    const key = `${prefix}${name}`;
+    const fp = fingerprint(name);
+    let reason;
+    if (!prefix) reason = "no-prefix";
+    else if (!LIFT_NAME.test(name)) reason = "name";
+    else if (CONTEXT_RESERVED.has(fp) || CONTEXT_CREDENTIAL.has(fp)) reason = "reserved";
+    else if (LIFT_RESERVED.has(name) || Object.prototype.hasOwnProperty.call(taken, key)) reason = "reserved";
+    else reason = liftRefusal(value);
+
+    if (reason) skipped.push({ name, reason });
+    else
+      candidates.push({
+        name,
+        key,
+        value,
+        cost: Buffer.byteLength(JSON.stringify({ [key]: value }), "utf8")
+      });
+  }
+
+  candidates.sort((a, b) => a.cost - b.cost || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const c of candidates) {
+    const next = { ...taken, ...attrs, [c.key]: c.value };
+    if (
+      Object.keys(next).length <= CONTEXT_MAX_PAIRS &&
+      managedContextBytes(next) <= maxBytes
+    ) {
+      attrs[c.key] = c.value;
+      lifted.push(c.name);
+    } else {
+      skipped.push({ name: c.name, reason: "budget" });
+    }
+  }
+  return { attrs, lifted, skipped };
+}
+
 /**
- * Builds a Reva Evaluation API v2 request (POST /pdp/v2/ai/evaluation).
+ * Builds a Reva evaluation request: the prompt at the root, and everything else in `rtg/a2a`
+ * (POST /pdp/ai/access/ai/evaluation).
  *
- * `context` takes flat scalars, scalar arrays, and records ONLY from a fixed allowlist.
- * Anything else is rejected outright, naming the offending key:
- *   400 invalid Cedar context: managed context records are not supported
- *       at managed context.<key>
+ * What is NOT sent matters as much as what is. There is no `context.conversation`,
+ * `context.hops` or `session.messages`: Reva keeps the thread's history itself, keyed by
+ * `threadId`, so this service stays stateless and nothing conversational has to be rebuilt
+ * from Copilot's chat history on every webhook. Each webhook is a standalone evaluation of
+ * ONE hop, described by the sentence `hopIntent()` builds — sending the user's prompt instead
+ * would compare the hop against itself, and no amount of drift would ever register.
  *
- * Probed against pr06 on 2026-09-10, one key at a time:
- *   conversation, hops, chatHistory   accepted (structured, and what we send)
- *   environment, onBehalfOf           ACCEPTED — both are on the allowlist
- *   chain, and any other record       400
- *   flat scalars, scalar arrays       accepted
- *
- * Note the middle row, because an earlier revision of this file asserted the opposite and
- * said sending those two "would have denied every call on v2". They do not.
- *
- * `onBehalfOf` is still not sent, because it is projected server-side from `principal` and
- * appears in the decision log without us sending it.
- *
- * `environment` IS sent, when REVA_ENVIRONMENT_MAP supplies a value. An earlier note here
- * called it unusable in a policy; the store schema disproves that — it is a declared context
- * attribute of type String with the enum PROD | STAGING | DEV | SANDBOX. What was wrong on
- * v1 was the SHAPE: v1 sent a Record (`{requestId, time, sourceIp, traceparent}`) where the
- * schema wants one of four strings, so no policy could ever have matched it.
- *
- * Entity IDS are free-form — nothing has to be registered in the store first. Entity TYPES
- * and ACTIONS are schema-bound and are checked:
- *   resource {type:"Widget"}  -> 403 invokeTool requires a Tool resource, resolved "Widget"
- *   action   "frobnicate"     -> 403 Tool resource requires action invokeTool
+ * `context` takes flat scalars and scalar arrays within a budget (CONTEXT_MAX_PAIRS pairs,
+ * MANAGED_CONTEXT_MAX_BYTES bytes). Tool arguments are lifted into it only when a context
+ * prefix is configured, and never when the name collides with an RTG field or looks like a
+ * credential — see liftInputValues().
  */
 export function buildPdpRequest(payload, authResult, correlationId, options = {}) {
   const plannerContext = normalizePlannerContext(payload);
@@ -189,6 +347,7 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
   const agent = meta.agent && typeof meta.agent === "object" ? meta.agent : {};
   const mapping = options.mapping || { users: {}, agents: {}, tools: {}, userGroups: {} };
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const promptKey = options.promptKey || "content";
 
   // The principal is the originating END USER, never the Entra transport identity and never
   // the agent, however deep the chain.
@@ -219,45 +378,12 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
   const agentName = agent.name || agent.id || "unknown-agent";
   const toolName = toolDefinition.name || toolDefinition.id || "unknown-tool";
   const inputValues = extractInputValues(payload);
-
-  const seg = segment(plannerContext, { nowMs });
-  const { messages, hops } = buildTurnCollections(seg.current, {
-    userId: userRes.id,
-    agentId: agentRes.id,
-    // Past tool hops go through the same mapping as the current one.
-    resolveToolId: (name, id) => resolveTool({ name, id }, mapping).id
+  const prompt = hopIntent(toolDefinition, inputValues, {
+    thought: plannerContext.thought,
+    includeThought: options.includePlannerThought !== false
   });
 
-  const startedAtMs = resolveStartedAt(seg.chat, seg.tools, nowMs);
-  const session = buildSessionBlock(seg.priorTurns, {
-    sessionId: meta.conversationId || meta.planId || correlationId || "",
-    startedAtMs,
-    maxTurns: options.sessionMaxTurns,
-    maxChars: options.sessionMaxChars
-  });
-
-  // Entry-hop rule: with nothing yet said, send an EMPTY context rather than hops beside an
-  // empty conversation. Do not state the current turn twice — transmission.content has it.
   const context = {};
-  if (messages.length) {
-    context.conversation = { messages };
-    context.hops = hops;
-  }
-
-  // Context splits in two, and the difference is what the PREFIX is for.
-  //
-  // The schema declares its own context attributes for invokeTool — onBehalfOf, chain,
-  // timestamp, sourceIp, geo, network, environment and so on. Those are the platform's
-  // names and are written verbatim: prefixing one would invent an attribute nobody
-  // declared. The prefix belongs only to attributes an operator ADDS to their store, which
-  // the platform namespaces as `<StoreName>_<attr>`.
-  //
-  // Attributes the schema does not know are accepted and ignored (verified against pr06 on
-  // 2026-09-10: a context full of undeclared keys evaluates normally). So sending a superset
-  // is safe; the schema only decides what a policy can be WRITTEN against. `required` in the
-  // schema is checked when ingesting entity data, not when evaluating — per Reva, the PDP
-  // evaluates whatever arrives and a policy fires if its attributes are present. That is why
-  // `chain` being both required and refused by this API is survivable rather than fatal.
   const prefix = options.contextAttrPrefix || "";
 
   // --- schema-declared, therefore UNPREFIXED ---
@@ -265,12 +391,10 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
     // Long. Declared required, and cheap to satisfy. Milliseconds — see envars.md; a policy
     // comparing against it has to agree about the unit, and the schema does not say.
     context.timestamp = nowMs;
-
     const sourceIp = meta.incomingClientIp;
     if (typeof sourceIp === "string" && sourceIp !== "") context.sourceIp = sourceIp;
 
-    // The schema's `environment` is the enum PROD | STAGING | DEV | SANDBOX, NOT the record
-    // v1 used to send — that mismatch, not any prohibition, is why the v1 shape was wrong.
+    // The schema's `environment` is the enum PROD | STAGING | DEV | SANDBOX.
     // Copilot only gives us an environment GUID, so the mapping has to be supplied.
     const env = options.environmentMap?.[agent.environmentId];
     if (typeof env === "string" && env !== "") context.environment = env;
@@ -302,8 +426,9 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
       copilotToolType: toolDefinition.type
     };
     for (const [key, value] of Object.entries(scalars)) {
-      if (typeof value === "string" && value !== "") context[`${prefix}${key}`] = value;
-      else if (typeof value === "boolean") context[`${prefix}${key}`] = value;
+      const full = `${prefix}${key}`;
+      if (typeof value === "string" && value !== "") context[full] = value;
+      else if (typeof value === "boolean") context[full] = value;
     }
   }
 
@@ -318,6 +443,22 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
   // accepted, but entity ATTRIBUTES are schema-defined in a way ids are not, and an
   // attribute the schema does not know is the classic silent-drop trap — so that stays out
   // until it can be checked against a store's actual schema.
+  let args = { lifted: [], skipped: [] };
+  if (options.liftInputValues !== false) {
+    args = liftInputValues(inputValues, { prefix, taken: context });
+    Object.assign(context, args.attrs);
+  }
+
+  // Drop pairs that exceed RTG budget after metadata+args.
+  while (
+    Object.keys(context).length > CONTEXT_MAX_PAIRS ||
+    managedContextBytes(context) > MANAGED_CONTEXT_MAX_BYTES
+  ) {
+    const keys = Object.keys(context).sort();
+    if (!keys.length) break;
+    delete context[keys[keys.length - 1]];
+  }
+
   const userGroups = resolveUserGroups(rawUserId, userRes.id, mapping);
   const entities =
     userGroups.length > 0
@@ -329,31 +470,30 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
         ]
       : undefined;
 
-  const body = {
+  const threadId = meta.conversationId || meta.planId || correlationId || "";
+
+  const a2a = {
     subject: { type: "Agent", id: agentRes.id, name: agentName },
     action: { name: "invokeTool" },
     resource: { type: "Tool", id: toolRes.id, name: toolName },
     principal: { type: "User", id: userRes.id },
-    context,
     transmission: {
-      promptKey: "content",
-      // "agent" because an agent is what is speaking here. This said "user" on v1 while
-      // `subject` on the same payload said Agent — and a user instruction is authoritative,
-      // it SETS intent rather than being measured against it, so labelling the agent's own
-      // decision "user" made ALIGNED correct however far the agent had wandered.
+      promptKey,
+      [promptKey]: prompt,
       role: "agent",
-      contentType: "text/plain",
-      // What THIS hop does, never the user's prompt — a hop compared against itself is
-      // always ALIGNED.
-      content: hopIntent(toolDefinition, inputValues, {
-        thought: plannerContext.thought,
-        includeThought: options.includePlannerThought !== false
-      }),
-      response: ""
-    },
-    inputValues,
-    session,
-    ...(entities ? { entities } : {})
+      contentType: "text/plain"
+    }
+  };
+  if (Object.keys(context).length) a2a.context = context;
+  if (threadId) {
+    a2a.threadId = threadId;
+    a2a.session = { id: threadId };
+  }
+  if (entities) a2a.entities = entities;
+
+  const body = {
+    "rtg/a2a": a2a,
+    [promptKey]: prompt
   };
 
   return {
@@ -361,11 +501,13 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
     resolutions: { user: userRes, agent: agentRes, tool: toolRes },
     principalSource,
     shape: {
-      conversation: messages.length,
-      hops: hops.length,
-      sessionTurn: session.turn,
-      sessionMessages: session.messages?.length || 0,
-      anchorSynthetic: seg.current.anchorIsSynthetic
+      envelope: "rtg/a2a",
+      action: "invokeTool",
+      threadId: threadId || null,
+      contextPairs: Object.keys(context).length,
+      managedContextBytes: managedContextBytes(context),
+      argsLifted: args.lifted,
+      argsSkipped: args.skipped
     }
   };
 }
@@ -412,16 +554,16 @@ function extractPdpReasonCode(pdpResponse) {
   return undefined;
 }
 
-function mapPdpResponse(pdpResponse, policyStoreId, pdpConfig, toolName) {
+function mapPdpResponse(pdpResponse, pdpConfig, toolName) {
   const d = extractDecisionField(pdpResponse);
   const allowed = d === true || d === "true" || d === "allow" || d === "Allow" || d === "ALLOW";
 
   const surface = Boolean(pdpConfig?.surfacePdpResponse);
   const pdpReason = surface ? extractPdpReasonText(pdpResponse) : "";
-  const slimMeta = { source: "reva-pdp", policyStoreId, ...(toolName ? { toolName } : {}) };
+  const slimMeta = { source: "reva-rtg", ...(toolName ? { toolName } : {}) };
 
   if (allowed) {
-    const reason = surface && pdpReason ? pdpReason : "Allowed by Reva PDP policy.";
+    const reason = surface && pdpReason ? pdpReason : "Allowed by Reva RTG policy.";
     const out = { blockAction: false, reason };
     const optionalCode = extractPdpReasonCode(pdpResponse);
     if (optionalCode != null) out.reasonCode = optionalCode;
@@ -444,16 +586,7 @@ function mapPdpResponse(pdpResponse, policyStoreId, pdpConfig, toolName) {
   };
 }
 
-/**
- * A connection that died mid-flight, as opposed to one that was refused or never resolved.
- * fetch wraps the real error as `cause`, so the code is one level down.
- */
-const RETRYABLE_SOCKET_CODES = new Set([
-  "ECONNRESET",
-  "EPIPE",
-  "ECONNABORTED",
-  "UND_ERR_SOCKET"
-]);
+const RETRYABLE_SOCKET_CODES = new Set(["ECONNRESET", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET"]);
 
 function socketErrorCode(err) {
   return err?.cause?.code || err?.code || null;
@@ -472,11 +605,10 @@ function safePdpUrlParts(pdpUrl) {
   }
 }
 
-/** Safe subset for client responses and DynamoDB observability (no tokens, no prompt text). */
+/** Safe subset for observability (no tokens, no prompt text). */
 export function summarizePdpDiagnostics(d) {
   if (!d || typeof d !== "object") return {};
   return {
-    policyStoreId: d.policyStoreId,
     pdpHost: d.pdpHost,
     pdpPath: d.pdpPath,
     latencyMs: d.latencyMs,
@@ -486,11 +618,8 @@ export function summarizePdpDiagnostics(d) {
     error: d.error,
     errorKind: d.errorKind,
     toolName: d.toolName,
-    // Names and counts only — safe to leave on, which is the point. A conversation/hops
-    // divergence is a defect, and this is the cheapest place to see it.
     payloadShape: d.payloadShape,
     entityResolution: d.entityResolution,
-    trimSteps: d.trimSteps,
     attempts: d.attempts,
     retriedAfter: d.retriedAfter,
     responsePreview:
@@ -508,12 +637,11 @@ export function summarizePdpDiagnostics(d) {
  * authorization service" sends them to their config; the wrong one costs a day.
  */
 export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correlationId) {
-  const { pdpUrl, policyStoreId, pdpToken, pdpOrigin } = pdpConfig;
+  const { pdpUrl, pdpToken, pdpOrigin } = pdpConfig;
   const started = Date.now();
   const urlParts = safePdpUrlParts(pdpUrl);
 
   const diagnostics = {
-    policyStoreId,
     pdpHost: urlParts.host,
     pdpPath: urlParts.pathname,
     latencyMs: 0,
@@ -526,13 +654,18 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
     toolName: payload?.toolDefinition?.name || null,
     payloadShape: null,
     entityResolution: null,
-    trimSteps: [],
     attempts: 0,
     retriedAfter: null
   };
 
-  const conversationId = payload?.conversationMetadata?.conversationId || "";
-  const traceparent = buildTraceparent(conversationId, correlationId);
+  // One trace per user message, one session per chat. Copilot issues a new planId for each
+  // user message (tool calls planned in that turn are expected to share it), while the
+  // conversationId spans the chat and is already the threadId / session.id. A planId with
+  // too few hex digits to be an id falls back to the conversation, as before.
+  const meta = payload?.conversationMetadata || {};
+  const planHex = String(meta.planId || "").replace(/[^0-9a-fA-F]/g, "");
+  const traceKey = planHex.length >= 8 ? meta.planId : meta.conversationId || "";
+  const traceparent = buildTraceparent(traceKey, correlationId);
 
   let built;
   try {
@@ -542,9 +675,9 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
       sendSchemaContext: pdpConfig.sendSchemaContext,
       environmentMap: pdpConfig.environmentMap,
       sendCopilotContext: pdpConfig.sendCopilotContext,
+      liftInputValues: pdpConfig.liftInputValues,
       includePlannerThought: pdpConfig.includePlannerThought,
-      sessionMaxTurns: pdpConfig.sessionMaxTurns,
-      sessionMaxChars: pdpConfig.sessionMaxChars
+      promptKey: pdpConfig.promptKey
     });
   } catch (err) {
     diagnostics.latencyMs = Date.now() - started;
@@ -571,17 +704,17 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
     return { ok: false, policyResult: null, diagnostics };
   }
 
-  const { body, trimSteps } = fitToBudget(built.body);
-  diagnostics.trimSteps = trimSteps;
-
+  const threadId = built.body["rtg/a2a"]?.threadId || "";
+  // Kong / LiteLLM: gateway credential on X-API-Token. No txn request — Copilot
+  // cannot forward a minted token on the next webhook.
   const headers = {
     "Content-Type": "application/json",
-    Authorization: `Bearer ${pdpToken}`,
-    policyStoreId
+    "X-API-Token": `Bearer ${pdpToken}`
   };
   if (pdpOrigin) headers.origin = pdpOrigin;
   if (correlationId) headers["x-ms-correlation-id"] = correlationId;
   if (traceparent) headers.traceparent = traceparent;
+  if (threadId) headers["X-Reva-Thread-Id"] = threadId;
 
   const budgetMs = pdpConfig.timeoutMs || 2500;
   // ONE deadline for the whole operation, not one per attempt. Microsoft's budget is about a
@@ -590,59 +723,75 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
   // asking. Whatever we do, we are done by `deadline`.
   const deadline = started + budgetMs;
 
-  let response = null;
-  let attempts = 0;
-
-  for (;;) {
-    attempts += 1;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      diagnostics.latencyMs = Date.now() - started;
-      diagnostics.attempts = attempts - 1;
-      diagnostics.error = `PDP timed out after ${budgetMs}ms`;
-      diagnostics.errorKind = "timeout";
-      return { ok: false, policyResult: null, diagnostics };
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), remaining);
-    try {
-      response = await fetch(pdpUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal
-      });
-      break;
-    } catch (err) {
-      const aborted = err?.name === "AbortError";
-
-      // Retry ONLY a socket that died under us, and only once. A pooled connection the peer
-      // closed while we were idle fails instantly and succeeds on a second try, and on a
-      // fail-closed path that failure blocks a legitimate tool call. Everything else is left
-      // alone on purpose: a timeout has already spent the budget, and a refused connection or
-      // failed DNS means the service is down, where an immediate retry only adds latency to
-      // an answer we already have.
-      if (!aborted && attempts === 1 && isRetryableSocketError(err) && Date.now() < deadline) {
-        diagnostics.retriedAfter = socketErrorCode(err);
-        continue;
+  async function postOnce(body) {
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return {
+          attempts,
+          error: `RTG timed out after ${budgetMs}ms`,
+          errorKind: "timeout",
+          response: null
+        };
       }
-
-      diagnostics.latencyMs = Date.now() - started;
-      diagnostics.attempts = attempts;
-      diagnostics.error = aborted
-        ? `PDP timed out after ${budgetMs}ms`
-        : err instanceof Error
-          ? err.message
-          : String(err);
-      diagnostics.errorKind = aborted ? "timeout" : "transport";
-      return { ok: false, policyResult: null, diagnostics };
-    } finally {
-      clearTimeout(timer);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), remaining);
+      try {
+        const response = await fetch(pdpUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        return { attempts, response, error: null, errorKind: null };
+      } catch (err) {
+        const aborted = err?.name === "AbortError";
+        if (!aborted && attempts === 1 && isRetryableSocketError(err) && Date.now() < deadline) {
+          diagnostics.retriedAfter = socketErrorCode(err);
+          continue;
+        }
+        return {
+          attempts,
+          response: null,
+          error: aborted
+            ? `RTG timed out after ${budgetMs}ms`
+            : err instanceof Error
+              ? err.message
+              : String(err),
+          errorKind: aborted ? "timeout" : "transport"
+        };
+      } finally {
+        clearTimeout(timer);
+      }
     }
   }
 
-  diagnostics.attempts = attempts;
+  let body = built.body;
+  let post = await postOnce(body);
+
+  // RTG may refuse the whole request when one context pair is invalid — retry without context.
+  if (post.response?.status === 400 && body["rtg/a2a"]?.context) {
+    const retryBody = structuredClone(body);
+    delete retryBody["rtg/a2a"].context;
+    const retry = await postOnce(retryBody);
+    if (retry.response) {
+      diagnostics.retriedAfter = diagnostics.retriedAfter || "context-refused";
+      post = retry;
+      body = retryBody;
+    }
+  }
+
+  diagnostics.attempts = post.attempts;
+  if (!post.response) {
+    diagnostics.latencyMs = Date.now() - started;
+    diagnostics.error = post.error;
+    diagnostics.errorKind = post.errorKind;
+    return { ok: false, policyResult: null, diagnostics };
+  }
+
+  const response = post.response;
 
   try {
     diagnostics.httpStatus = response.status;
@@ -662,34 +811,28 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
     const decisionField =
       firstResult && typeof firstResult === "object" ? extractDecisionField(firstResult) : undefined;
 
-    // The Evaluation API returns 200 for allow and 403 for deny, both carrying a `decision`
-    // body. A 403 deny is a block, not a transport failure.
+    // 2xx is an allow and a 403 carrying a decision is a deny. A 2xx whose guardrails report
+    // `conditional_allow` is an allow too, because Copilot only understands blockAction
+    // true | false.
     //
-    // But a decision is only authoritative on those two statuses. Anything else is a fault
-    // EVEN WHEN it carries `decision:false` — verified against pr06 on 2026-09-10, where a
-    // body the API rejects answers:
-    //   400 {"decision":false,"context":{"reason":"invalid session: ..."}}
-    // Reading that as a decision reported OUR OWN malformed request to Copilot as
-    // reasonCode 101, "Blocked by Reva authorization policy", which sends whoever debugs it
-    // into Cedar hunting a rule that does not exist. The status is the only thing that
-    // separates "the policy said no" from "we asked the question wrong".
-    // 403 is overloaded, so the status alone is not enough. Probed on pr06 2026-09-10:
-    //
-    //   real Cedar denial      403  error_type "POLICY_DENIED"  "authorization denied by policy"
-    //   wrong entity type      403  (no error_type)             "...requires a Tool resource..."
-    //   wrong action           403  (no error_type)             "...requires action invokeTool"
-    //   malformed session/ctx  400  (no error_type)
-    //
-    // The last three are OUR payload being wrong. `error_type` is the only positive signal
-    // that a 403 is a decision rather than a rejection, so it is what we key on.
-    //
-    // If Reva ever stops emitting the field, real denials degrade to "invalid-payload":
-    // still blocked, still fail-closed, reasonCode 103 instead of 101, and the event still
-    // carries the PDP's own "authorization denied by policy" — a wrong label, never a wrong
-    // decision. That is the safe direction to be wrong in, and the reverse (calling our own
-    // bad request a policy deny) is the failure this whole path exists to prevent.
+    // A 403 now counts as a policy deny when it carries ANY `decision` field, not only when
+    // `error_type` is POLICY_DENIED. That is deliberate and has a cost: a request Reva
+    // rejects for a schema reason (wrong entity type or action) also answers 403 with a
+    // decision, and is now reported as a policy block (reasonCode 101) where it used to be
+    // an invalid payload. The wrong label is the safe direction to be wrong in — the call is
+    // blocked either way — so when a block looks unexplained, read `pdpReason` on the
+    // observability event before hunting for a Cedar rule.
+    const guardrails = firstResult?.guardrails;
+    const conditionalAllow =
+      response.ok &&
+      guardrails &&
+      typeof guardrails === "object" &&
+      guardrails.outcome === "conditional_allow";
+
     const isPolicyDecision =
-      response.ok || (response.status === 403 && firstResult?.error_type === "POLICY_DENIED");
+      response.ok ||
+      (response.status === 403 &&
+        (firstResult?.error_type === "POLICY_DENIED" || decisionField !== undefined));
 
     if (!isPolicyDecision) {
       // The PDP answers JSON on every status it owns — allow, deny, and the rejections it
@@ -727,7 +870,7 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
         const contentType = response.headers.get("content-type") || "no content-type";
         const server = response.headers.get("server");
         diagnostics.error =
-          `HTTP ${response.status}: blocked before reaching the PDP — non-JSON body ` +
+          `HTTP ${response.status}: blocked before reaching the RTG — non-JSON body ` +
           `(${contentType}${server ? `, server: ${server}` : ""})`;
         diagnostics.errorKind = "upstream-blocked";
       } else {
@@ -745,10 +888,25 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
     // Only a response we already accepted as a decision reaches here: a 2xx, or a 403 that
     // declared itself POLICY_DENIED. Either way a missing `decision` is the API contradicting
     // itself, which is a protocol fault — 401 and non-policy 403s were classified above.
+    if (conditionalAllow) {
+      diagnostics.rawDecision = true;
+      diagnostics.pdpReason = String(guardrails.reason || "conditional allow").slice(0, 300);
+      const toolName = payload?.toolDefinition?.name || "";
+      return {
+        ok: true,
+        policyResult: {
+          blockAction: false,
+          reason: diagnostics.pdpReason,
+          details: { source: "reva-rtg", conditionalAllow: true, ...(toolName ? { toolName } : {}) }
+        },
+        diagnostics
+      };
+    }
+
     if (decisionField === undefined) {
       diagnostics.error = parsed
         ? "Response missing decision field"
-        : "Invalid JSON in PDP response";
+        : "Invalid JSON in RTG response";
       diagnostics.errorKind = "protocol";
       return { ok: false, policyResult: null, diagnostics };
     }
@@ -760,7 +918,7 @@ export async function evaluateViaRevaPdp(payload, pdpConfig, authResult, correla
     // depends on it: "something would have been denied" without the reason is not a finding.
     diagnostics.pdpReason = extractPdpReasonText(firstResult) || null;
     const toolName = payload?.toolDefinition?.name || "";
-    const policyResult = mapPdpResponse(firstResult, policyStoreId, pdpConfig, toolName);
+    const policyResult = mapPdpResponse(firstResult, pdpConfig, toolName);
     return { ok: true, policyResult, diagnostics };
   } catch (err) {
     // Reading the response, not making the request — a retry would not help.

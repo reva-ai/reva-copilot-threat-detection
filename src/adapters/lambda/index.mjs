@@ -7,8 +7,14 @@
  * observability routes end up genuinely separable from the authorization path rather than
  * separable in principle.
  *
- * Set the Lambda handler to `index.<name>` for the route you are deploying, or use the
- * per-route entry files alongside this one if your tooling expects `index.handler`.
+ * Lambda resolves a handler string as `<path to file, no extension>.<export name>`, relative
+ * to the zip root. With the repository root as the zip root:
+ *
+ *   src/adapters/lambda/index.analyzeToolExecution
+ *   src/adapters/lambda/index.validate
+ *
+ * (zip only `src/` and drop the leading `src/`.) test/lambda-resolution.test.js resolves these
+ * strings the way the Lambda Node runtime does, against a copy laid out like the zip.
  */
 import { handleValidate } from "../../routes/validate.mjs";
 import { handleAnalyzeToolExecution } from "../../routes/analyze-tool-execution.mjs";
