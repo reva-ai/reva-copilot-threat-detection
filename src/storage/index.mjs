@@ -32,6 +32,8 @@ export async function getStorage(env = process.env) {
   const name = chooseBackendName(env);
   if (name === "memory") {
     backend = await import("./memory.mjs");
+  } else if (name === "log") {
+    backend = await import("./log.mjs");
   } else if (name === "dynamodb") {
     // Lazy, and with a diagnosis rather than a bare module-not-found: the optional
     // dependency being absent is a configuration mistake, not a crash.
@@ -44,7 +46,7 @@ export async function getStorage(env = process.env) {
       );
     }
   } else {
-    throw new Error(`Unknown STORAGE_BACKEND "${name}". Use "memory" or "dynamodb".`);
+    throw new Error(`Unknown STORAGE_BACKEND "${name}". Use "memory", "log" or "dynamodb".`);
   }
 
   if (typeof backend.getPolicyConfig !== "function") {

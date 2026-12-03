@@ -35,9 +35,8 @@ async function loadRoute(env = {}) {
 const BASE_ENV = {
   ALLOW_INSECURE_LOCAL_AUTH: "true",
   AUTH_TOKEN: "dev-token",
-  REVA_PDP_URL: "https://pdp.example/pdp/v2/ai/evaluation",
-  REVA_POLICY_STORE_ID: "store-1",
-  REVA_PDP_TOKEN: "tok",
+  REVA_HOST: "https://pdp.example",
+  REVA_AUTH_TOKEN: "tok",
   REVA_PDP_TIMEOUT_MS: "200"
 };
 

@@ -237,3 +237,13 @@ test("redaction survives payloads that are missing pieces", () => {
     assert.doesNotThrow(() => redactAnalyzePayload(odd));
   }
 });
+
+// ── static token comparison ─────────────────────────────────────────────────
+
+test("the static dev token accepts only the exact value, of any length", async () => {
+  const auth = createAuth({ mode: "static", staticToken: "dev-token" });
+  assert.equal((await auth.authenticateBearerToken("dev-token")).ok, true);
+  for (const wrong of ["dev-toke", "dev-token2", "x", "DEV-TOKEN", "d".repeat(5000)]) {
+    assert.equal((await auth.authenticateBearerToken(wrong)).ok, false, wrong.slice(0, 12));
+  }
+});
