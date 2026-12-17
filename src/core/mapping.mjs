@@ -14,7 +14,7 @@
  * So the id is unusable for tools and agents, and slugifying the DISPLAY NAME is the only
  * thing that works without configuration.
  *
- * MAPPING IS COSMETIC, NOT LOAD-BEARING. Verified against pr06 on 2026-09-10: entity ids are
+ * MAPPING IS COSMETIC, NOT LOAD-BEARING. Verified against the Reva PDP: entity ids are
  * free-form strings. A request naming ids that exist nowhere in the store — raw Entra and
  * Dataverse GUIDs, never ingested — is evaluated normally. What the API does constrain is
  * the entity TYPE and the ACTION, which come from the schema:
@@ -151,5 +151,5 @@ export function resolveTool(toolDefinition, config) {
 // REVA_ON_UNMAPPED_ENTITY and unmappedEntities() were removed here. They refused a request
 // whose agent or tool resolved only by slug, on the premise that an unregistered id reaches
 // the PDP as a non-existent entity and comes back as `403 authorization denied by policy`.
-// pr06 answers 200 and evaluates it. The refusal was therefore blocking traffic the PDP
+// The PDP answers 200 and evaluates it. The refusal was therefore blocking traffic the PDP
 // would have allowed, and the header comment above records what changed.

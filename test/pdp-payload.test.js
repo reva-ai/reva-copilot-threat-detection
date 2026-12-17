@@ -127,12 +127,12 @@ test("tool arguments lift under the store prefix when configured", () => {
 test("entity maps still resolve ids", () => {
   const envelope = a2a(
     build("microsoft-analyze-allow", {
-      REVA_PRINCIPAL_ID_MAP: JSON.stringify({ "user-guid": "amit" }),
+      REVA_PRINCIPAL_ID_MAP: JSON.stringify({ "user-guid": "alice" }),
       REVA_AGENT_ID_MAP: JSON.stringify({ "agent-guid": "underwriter-copilot" }),
       REVA_TOOL_ID_MAP: JSON.stringify({})
     })
   );
-  assert.equal(envelope.principal.id, "amit");
+  assert.equal(envelope.principal.id, "alice");
   assert.equal(envelope.subject.id, "underwriter-copilot");
 });
 

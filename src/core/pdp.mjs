@@ -402,7 +402,7 @@ export function buildPdpRequest(payload, authResult, correlationId, options = {}
 
   // --- ours, therefore PREFIXED ---
   //
-  // A store built on named-entity policies asks "is this amit calling fetch-risk-score?",
+  // A store built on named-entity policies asks "is this alice calling fetch-risk-score?",
   // which needs both registered. A store written openly asks "may any agent call this tool,
   // given the circumstances?" — and the circumstances have to be in the payload or the rule
   // has nothing to test. These are the discriminators Copilot gives us that a reviewer would
