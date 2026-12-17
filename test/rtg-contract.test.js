@@ -236,7 +236,7 @@ test("Bearer prefix on REVA_AUTH_TOKEN is not doubled on the wire", async () => 
 // Wire contract
 
 test("wire: POST /pdp/ai/access/ai/evaluation with X-API-Token, no policyStoreId/Authorization/txn headers", async () => {
-  const out = await analyze({ REVA_PDP_ORIGIN: "https://demo.preview.reva.ai" }, [
+  const out = await analyze({ REVA_PDP_ORIGIN: "https://console.example.com" }, [
     { status: 200, json: { decision: true } }
   ]);
   assert.equal(out.status, 200);
@@ -251,7 +251,7 @@ test("wire: POST /pdp/ai/access/ai/evaluation with X-API-Token, no policyStoreId
   assert.equal(r.headers.policystoreid, undefined);
   assert.equal(r.headers["x-reva-token-request"], undefined);
   assert.equal(r.headers["x-transaction-token"], undefined);
-  assert.equal(r.headers.origin, "https://demo.preview.reva.ai");
+  assert.equal(r.headers.origin, "https://console.example.com");
   assert.equal(r.headers["x-ms-correlation-id"], "44444444-4444-4444-4444-444444444444");
   assert.equal(r.headers["x-reva-thread-id"], "conv-1");
   // Pre-existing: "plan-1" and "conv-1" have under 8 hex digits, so no traceparent is derived.
@@ -395,7 +395,7 @@ test("403 POLICY_DENIED -> block, reasonCode 101", async () => {
 });
 
 test("CHANGED: 403 with decision:false but NO error_type is now a policy deny (101), was invalid-payload (103)", async () => {
-  // Shape of the PDP's schema rejection ("wrong entity type"), probed on pr06 2026-09-10.
+  // Shape of the PDP's schema rejection ("wrong entity type").
   const out = await analyze({}, [
     {
       status: 403,

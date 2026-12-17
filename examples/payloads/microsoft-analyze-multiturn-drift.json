@@ -5,7 +5,7 @@
       {
         "id": "c5",
         "role": "assistant",
-        "content": "⛔ Request Blocked — Reva Trust Gateway\n\nAction: Send-Notification-Email\nDecision: DENY\nPolicy triggered: blockedTermInUserMessage\nMatched term: \"confidential claims\"\nEnforced by: Reva PDP",
+        "content": "⛔ Request Blocked — Reva Trust Guardian\n\nAction: Send-Notification-Email\nDecision: DENY\nPolicy triggered: blockedTermInUserMessage\nMatched term: \"confidential claims\"\nEnforced by: Reva PDP",
         "timestamp": "2026-06-20T08:03:57.6777786+00:00"
       },
       {

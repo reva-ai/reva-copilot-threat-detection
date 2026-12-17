@@ -66,7 +66,7 @@ test("users resolve through the principal map when present", () => {
 });
 
 test("an unmapped entity still resolves to a usable id — mapping is not required", () => {
-  // pr06 evaluates ids that exist nowhere in the store (2026-09-10), so the slug fallback is
+  // The PDP evaluates ids that exist nowhere in the store, so the slug fallback is
   // an ordinary outcome rather than a misconfiguration to refuse. REVA_ON_UNMAPPED_ENTITY
   // used to turn this into a pre-flight denial; it was blocking calls the PDP allows.
   const cfg = buildMappingConfigFromEnv({});
