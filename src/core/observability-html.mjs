@@ -65,6 +65,12 @@ export function buildObservabilityHtml(publicApiBase, obsMaxEvents, eventsStorag
 
       function forgetToken() { sessionToken = null; }
 
+      // Events carry values from Copilot and the model (tool arguments, names), so
+      // everything is escaped before it reaches innerHTML.
+      function esc(value) {
+        return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      }
+
       function render(events) {
         const root = document.getElementById("events");
         if (!events.length) {
@@ -79,15 +85,15 @@ export function buildObservabilityHtml(publicApiBase, obsMaxEvents, eventsStorag
           const decisionClass = decision === "Allow" ? "allow" : decision === "Block" ? "block" : "na";
           return '<div class="event">' +
             '<div class="meta">' +
-            '<strong>#' + event.id + '</strong>' +
-            '<span>' + new Date(event.timestamp).toLocaleString() + '</span>' +
-            '<span><strong>Path:</strong> ' + event.path + '</span>' +
-            '<span><strong>Status:</strong> ' + event.statusCode + '</span>' +
-            '<span><strong>Auth:</strong> ' + event.authType + '</span>' +
-            '<span><strong>Correlation:</strong> ' + (event.correlationId || '-') + '</span>' +
+            '<strong>#' + esc(event.id) + '</strong>' +
+            '<span>' + esc(new Date(event.timestamp).toLocaleString()) + '</span>' +
+            '<span><strong>Path:</strong> ' + esc(event.path) + '</span>' +
+            '<span><strong>Status:</strong> ' + esc(event.statusCode) + '</span>' +
+            '<span><strong>Auth:</strong> ' + esc(event.authType) + '</span>' +
+            '<span><strong>Correlation:</strong> ' + esc(event.correlationId || '-') + '</span>' +
             '<span class="badge ' + decisionClass + '">' + decision + '</span>' +
             '</div>' +
-            '<pre>' + JSON.stringify(event, null, 2) + '</pre>' +
+            '<pre>' + esc(JSON.stringify(event, null, 2)) + '</pre>' +
             '</div>';
         }).join('');
       }

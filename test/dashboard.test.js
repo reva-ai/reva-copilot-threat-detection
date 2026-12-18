@@ -42,3 +42,39 @@ test("a PUBLIC_API_BASE with a trailing slash does not produce a double slash", 
   assert.doesNotThrow(() => new Function(scriptOf(html)));
   assert.ok(!html.includes("prod//"), "base URL joining must not double the slash");
 });
+
+/** Run the page script against a stub DOM and return what render() put in #events. */
+async function renderWith(events) {
+  const { runInNewContext } = await import("node:vm");
+  const nodes = {};
+  const el = (id) =>
+    (nodes[id] ??= { id, innerHTML: "", textContent: "", className: "", addEventListener() {} });
+  const ctx = {
+    document: { getElementById: el },
+    prompt: () => "cfg",
+    fetch: async () => ({ status: 200, ok: true, json: async () => ({ events }) }),
+    setInterval: () => 0,
+    clearInterval: () => {},
+    console
+  };
+  runInNewContext(scriptOf(buildObservabilityHtml("", 200)), ctx);
+  await new Promise((r) => setImmediate(r));
+  return el("events").innerHTML;
+}
+
+test("event content is escaped before it reaches the page", async () => {
+  const evil = '<img src=x onerror="alert(1)">';
+  const html = await renderWith([
+    {
+      id: 1,
+      timestamp: "2026-11-26T00:00:00Z",
+      path: evil,
+      statusCode: 200,
+      authType: "entra",
+      response: { blockAction: false },
+      requestPayload: { toolDefinition: { name: evil } }
+    }
+  ]);
+  assert.ok(!html.includes("<img"), "no markup from the event survives");
+  assert.ok(html.includes("&lt;img src=x"), "it is shown as text instead");
+});
